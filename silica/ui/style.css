@@ -1053,3 +1053,17 @@ aside [data-do="close"] {
     width: 34%;
   }
 }
+.connection {
+  border-block: 1px solid var(--line);
+  padding-bottom: 18px;
+}
+.connection code {
+  display: block;
+  margin-top: 5px;
+}
+.connection .green {
+  color: var(--green);
+}
+.connection p:last-child {
+  margin-bottom: 0;
+}

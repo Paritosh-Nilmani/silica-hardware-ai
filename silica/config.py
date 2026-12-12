@@ -9,15 +9,17 @@ def read_config(secrets):
         if name in os.environ:
             return os.environ[name]
         try:
-            return secrets.get(name, default)
+            value = secrets.get(name, default)
+            return value if isinstance(value, str) else default
         except FileNotFoundError:
             return default
 
     local = os.environ.get("SILICA_LOCAL") == "1"
-    key = get("GEMINI_API_KEY")
+    key = get("GEMINI_API_KEY").strip()
     engines = {"Deterministic": None}
     if key:
-        engines["Gemini"] = Gemini(key, get("GEMINI_MODEL", "gemini-3.1-flash-lite"))
+        model = get("GEMINI_MODEL").strip() or "gemini-3.1-flash-lite"
+        engines["Gemini"] = Gemini(key, model)
     if local:
         engines["Ollama"] = Ollama(get("OLLAMA_MODEL", "qwen3:4b"))
     return engines, local and native_allowed()

@@ -1,14 +1,16 @@
 """Models select tools. They never write the facts displayed to users."""
 
 import json
+from contextlib import closing
 from dataclasses import dataclass, field
 from typing import Protocol
 
 import httpx
 
 from .audit import MAX_CALLS, Request
+from .diagnostics import Diagnostic, provider_failure
 from .parsers import redact
-from .policy import TOOLS
+from .policy import TOOLS, validate
 from .schema import NoArgs
 
 SYSTEM = """Select read-only hardware functions to answer the user's question.
@@ -37,30 +39,62 @@ def declarations(names):
     ]
 
 
+class ResponseError(Exception):
+    """A model response with a safe, known failure category."""
+
+    def __init__(self, diagnostic: Diagnostic):
+        self.diagnostic = diagnostic
+        super().__init__(diagnostic.value)
+
+
+def _gemini_calls(response):
+    if not response.candidates:
+        if response.prompt_feedback and response.prompt_feedback.block_reason:
+            raise ResponseError(Diagnostic.BLOCKED)
+        return []
+    reason = response.candidates[0].finish_reason
+    if reason in ("SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"):
+        raise ResponseError(Diagnostic.BLOCKED)
+    if reason not in (None, "STOP"):
+        raise ResponseError(Diagnostic.MALFORMED)
+    calls = response.function_calls or []
+    if any(c.will_continue or c.partial_args for c in calls):
+        raise ResponseError(Diagnostic.MALFORMED)
+    return calls
+
+
 @dataclass
 class Gemini:
     api_key: str = field(repr=False)
     model: str
     name = "Gemini"
 
-    def plan(self, prompt, names):
+    @property
+    def display_model(self):
+        # Never expose arbitrary configuration values to a public browser.
+        if self.model in ("gemini-3.1-flash-lite", "gemini-2.5-flash-lite"):
+            return self.model
+        return "Custom Gemini model"
+
+    def plan(self, prompt, names, *, probe=False):
         from google import genai
         from google.genai import types as t
 
+        # Gemini accepts a parameterless declaration. Keep Pydantic's strict
+        # NoArgs contract at dispatch, independently of provider schema support.
         functions = [
-            t.FunctionDeclaration(
-                name=f["name"],
-                description=f["description"],
-                parameters_json_schema=f["parameters"],
-            )
-            for f in declarations(names)
+            t.FunctionDeclaration(name=name, description=TOOLS[name].description)
+            for name in names
         ]
         config = t.GenerateContentConfig(
             system_instruction=SYSTEM,
             tools=[t.Tool(function_declarations=functions)],
             automatic_function_calling=t.AutomaticFunctionCallingConfig(disable=True),
             tool_config=t.ToolConfig(
-                function_calling_config=t.FunctionCallingConfig(mode="AUTO")
+                function_calling_config=t.FunctionCallingConfig(
+                    mode="ANY" if probe else "AUTO",
+                    allowed_function_names=names if probe else None,
+                )
             ),
             max_output_tokens=1024,
             temperature=0,
@@ -72,11 +106,11 @@ class Gemini:
         with genai.Client(
             api_key=self.api_key, vertexai=False, http_options=options
         ) as client:
-            for _ in range(2):
+            for _ in range(1 if probe else 2):
                 response = client.models.generate_content(
                     model=self.model, contents=contents, config=config
                 )
-                calls = response.function_calls or []
+                calls = _gemini_calls(response)
                 if not calls:
                     return
                 feedback = yield [
@@ -94,6 +128,27 @@ class Gemini:
                     for call, f in zip(calls, feedback, strict=True)
                 ]
                 contents.append(t.Content(role="user", parts=parts))
+
+    def check_connection(self) -> Diagnostic:
+        """One fixed inference, no session context and no hardware dispatch."""
+        name = "get_system_capabilities"
+        try:
+            with closing(
+                self.plan("Which inspection tools are available?", [name], probe=True)
+            ) as steps:
+                calls = next(steps, [])
+        except ResponseError as exc:
+            return exc.diagnostic
+        except Exception as exc:
+            return provider_failure(exc)
+        if not calls:
+            return Diagnostic.NO_CALL
+        try:
+            if len(calls) == 1 and validate(calls[0]) == name:
+                return Diagnostic.CONNECTED
+        except (TypeError, ValueError):
+            pass
+        return Diagnostic.POLICY
 
 
 @dataclass
@@ -137,37 +192,48 @@ class Ollama:
                 )
 
 
-def select(planner: Planner, question: str, history: list, request: Request) -> str:
-    """Return a safe explanation when deterministic routing is needed."""
+def _provider_steps(planner, prompt, names):
+    # Only wrap the external provider. A local policy or dispatch failure must
+    # never be mistaken for a quota, network or authentication problem.
+    try:
+        yield from planner.plan(prompt, names)
+    except ResponseError as exc:
+        return exc.diagnostic
+    except Exception as exc:
+        return provider_failure(exc)
+
+
+def select(
+    planner: Planner, question: str, history: list, request: Request, *, required=()
+) -> str:
+    """Validate each proposal. Return a safe notice if local routing is needed."""
     names = [
         name
         for name, enabled in request.inspector.provider.available().items()
         if enabled
     ]
     prompt = json.dumps({"question": redact(question), "recent_tools": history[-3:]})
-    try:
-        steps = planner.plan(prompt, names)
-        try:
-            feedback = None
-            for _ in range(2):
+    with closing(_provider_steps(planner, prompt, names)) as steps:
+        feedback = None
+        for _ in range(2):
+            try:
                 calls = steps.send(feedback)
-                feedback = []
-                for raw in calls[: MAX_CALLS + 1]:
-                    evidence = request.invoke(raw, offered=names)
-                    if evidence is None:
-                        return "A model call was rejected."
-                    feedback.append(
-                        {"name": evidence.tool, "status": evidence.status.value}
-                    )
-                if request.attempts >= MAX_CALLS or not feedback:
-                    break
-        except StopIteration:
-            pass
-        finally:
-            steps.close()
-        if not request.results:
-            return "No tools selected by the model."
-        return ""
-    except Exception:
-        # Provider exceptions can contain API keys, request data or private URLs.
-        return "Model unavailable or rate limited."
+            except StopIteration as done:
+                if isinstance(done.value, Diagnostic):
+                    return done.value.value
+                break
+            feedback = []
+            for raw in calls[: MAX_CALLS + 1]:
+                evidence = request.invoke(raw, offered=names)
+                if evidence is None:
+                    return f"{Diagnostic.POLICY.value} {request.events[-1].reason}."
+                feedback.append(
+                    {"name": evidence.tool, "status": evidence.status.value}
+                )
+            if request.attempts >= MAX_CALLS or not feedback:
+                break
+            # The answer is written locally. Avoid a redundant API request
+            # when the initial batch has satisfied every known dependency.
+            if required and all(name in request.results for name in required):
+                break
+    return "" if request.results else Diagnostic.NO_CALL.value

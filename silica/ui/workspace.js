@@ -145,8 +145,14 @@ function settings(d) {
   return `<h2>Answer engine</h2>
   ${d.engines.length > 1 ? select("engine", "Choose a provider", d.engines, d.engine, "terminal") : "<p>Deterministic mode is the only engine configured.</p>"}
   <p>Deterministic mode uses local rules. Gemini and Ollama select read-only tools. SILICA calculates the facts locally in every mode.</p>
+  <section class="connection">
+    <h3>Gemini connection</h3>
+    ${d.gemini.model ? `<code>${esc(d.gemini.model)}</code>` : ""}
+    <p class="${d.gemini.state === "CONNECTED" ? "green" : ""}" role="status">${esc(d.gemini.message)}</p>
+    ${d.engine === "Gemini" ? `<p>Send one fixed test question to Gemini. This uses API quota and sends no chat history or hardware data.</p>${control("probe", "activity", "Test Gemini connection")}` : d.gemini.model ? "<p>Select Gemini above to run a connection test.</p>" : ""}
+  </section>
   <h3>Cloud privacy</h3>
-  <p>${d.engines.includes("Gemini") ? "Gemini is configured." : "Gemini is off. Configure GEMINI_API_KEY on the server to enable it."} When selected, Gemini receives your filtered question, recent tool names and retrieval statuses. Filtering is imperfect. Never enter secrets or personal information. Free-tier provider data policies apply.</p>
+  <p>When selected, Gemini receives your filtered question, recent tool names and retrieval statuses. Filtering is imperfect. Never enter secrets or personal information. Free-tier provider data policies apply.</p>
   <h3>Local operation</h3>
   <p>${d.engines.includes("Ollama") ? "Ollama connects to the local model server on port 11434. Use a downloaded model for offline operation." : "Native inspection and Ollama require a private installation with SILICA_LOCAL=1."}</p>
   <h3>Session data</h3><p>The server keeps up to 12 turns and 100 events in this session. Switching profiles or starting a new chat clears them and reads a fresh snapshot. JSON reports exclude your questions.</p>
@@ -223,7 +229,11 @@ export default function (component) {
     dialog.close();
     find(".busy").hidden = false;
     find(".busy").textContent =
-      kind === "ask" ? "Checking evidence…" : "Updating workspace…";
+      kind === "ask"
+        ? "Checking evidence…"
+        : kind === "probe"
+          ? "Testing Gemini…"
+          : "Updating workspace…";
     setTriggerValue("action", { kind, value });
   }
   function modal(title, body) {
@@ -303,6 +313,7 @@ export default function (component) {
     if (cmd === "close") return dialog.open ? dialog.close() : closePanel();
     if (cmd === "dismiss") b.parentElement.remove();
     if (cmd === "clear" || cmd === "refresh") action(cmd);
+    if (cmd === "probe") action("probe");
     if (cmd === "audit") action("page", d.pages[4]);
     if (cmd === "mode") {
       modal(

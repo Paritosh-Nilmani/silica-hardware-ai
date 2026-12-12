@@ -6,8 +6,10 @@ import pytest
 
 from silica.chat import BAT, BOARD, CPU, DISKS, GPU, RAM, SLOTS, Conversation, Limiter
 from silica.config import read_config
+from silica.diagnostics import Diagnostic
 from silica.llm import Gemini, Ollama
 from silica.providers import LIVE, SAMPLES, Demo
+from silica.schema import NoArgs
 from silica.workspace import PAGES, Workspace
 
 
@@ -173,7 +175,7 @@ def test_capabilities():
     assert "rejected" in turn["notice"] and "unavailable" in reply(turn)
 
 
-@pytest.mark.parametrize("names", [("get_shell",), (RAM, RAM), ("lsblk",)])
+@pytest.mark.parametrize("names", [("get_shell",), ("lsblk",)])
 def test_bad_model(chat, names):
     t = chat.ask("RAM?", Planner(*names))
     assert "rejected" in t["notice"] and "16 GiB" in reply(t)
@@ -191,7 +193,7 @@ def test_provider_failure(chat):
     m.plan.side_effect = RuntimeError("429 secret token")
     turn = chat.ask("CPU", m)
     assert "secret" not in json.dumps(turn)
-    assert turn["engine"] == "Deterministic" and "rate limited" in turn["notice"]
+    assert turn["engine"] == "Deterministic" and Diagnostic.SDK.value == turn["notice"]
     assert "i7" in reply(turn)
 
 
@@ -200,10 +202,20 @@ def gemini_exchange(monkeypatch):
     """Exercise the pinned SDK and intercept the serialized HTTP exchange."""
     sent = []
     responses = []
+    model = Gemini("unit-test", "gemini-3.1-flash-lite")
 
     def respond(client, request, *args, **kwargs):
+        assert request.method == "POST"
+        assert request.url.host == "generativelanguage.googleapis.com"
+        assert request.url.path == f"/v1beta/models/{model.model}:generateContent"
+        assert request.extensions["timeout"]["read"] == 12
         sent.append(json.loads(request.content))
         body = responses.pop(0)
+        if isinstance(body, Exception):
+            raise body
+        if isinstance(body, tuple):
+            status, data = body
+            return httpx.Response(status, request=request, json=data)
         if isinstance(body, int):
             return httpx.Response(
                 body, request=request, json={"error": {"message": "private failure"}}
@@ -222,7 +234,7 @@ def gemini_exchange(monkeypatch):
         )
 
     monkeypatch.setattr(httpx.Client, "send", respond)
-    return Gemini("unit-test", "gemini-3.1-flash-lite"), sent, responses
+    return model, sent, responses
 
 
 def test_gemini_sdk(chat, gemini_exchange):
@@ -241,9 +253,8 @@ def test_gemini_sdk(chat, gemini_exchange):
     functions = sent[0]["tools"][0]["functionDeclarations"]
     assert GPU in {f["name"] for f in functions}
     for f in functions:
-        schema = f.get("parametersJsonSchema") or f["parameters_json_schema"]
-        assert schema["type"] == "object" and schema["properties"] == {}
-        assert schema["additionalProperties"] is False
+        assert set(f) == {"name", "description"}
+    assert NoArgs.model_json_schema()["additionalProperties"] is False
     assert sent[0]["toolConfig"]["functionCallingConfig"]["mode"] == "AUTO"
     assert "systemInstruction" in sent[0]
     question, original, feedback = sent[1]["contents"]
@@ -297,9 +308,11 @@ def test_gemini_quota_failure(chat, gemini_exchange, first_round):
     if not first_round:
         responses.append([{"functionCall": {"name": CPU, "args": {}}}])
     responses.append(429)
-    turn = chat.ask("CPU?", model)
+    turn = chat.ask("CPU and RAM?", model)
     assert len(sent) == (1 if first_round else 2)
-    assert "rate limited" in turn["notice"] and "private failure" not in str(turn)
+    assert Diagnostic.QUOTA.value == turn["notice"] and "private failure" not in str(
+        turn
+    )
     assert "i7" in reply(turn)
     assert turn["engine"].startswith("Deterministic" if first_round else "Gemini")
 
@@ -373,3 +386,238 @@ def test_vm_advice(monkeypatch):
     assert "Virtual machine" in c.visibility
     assert "cannot confirm" in reply(c.ask("can I add RAM?"))
     assert "unverified" in reply(c.ask("how many CPU cores?"))
+
+
+def call(name, **fields):
+    return {"functionCall": {"name": name, **fields}}
+
+
+def test_duplicate_calls_reuse_read_and_preserve_ids(
+    chat, gemini_exchange, monkeypatch
+):
+    model, sent, responses = gemini_exchange
+    provider = chat.inspector.provider
+    collect = Mock(wraps=provider.collect)
+    monkeypatch.setattr(provider, "collect", collect)
+    responses.extend(
+        [
+            [call(GPU, id="a"), call(GPU, id="b", args={}), call(CPU, id="c")],
+            [{"text": "DONE"}],
+        ]
+    )
+    turn = chat.ask("display silicon?", model)
+    collect.assert_called_once_with(GPU)
+    assert not turn["notice"] and [a["tool"] for a in turn["answers"]] == [GPU, CPU]
+    duplicate = turn["events"][1]
+    assert duplicate["cached"] and duplicate["decision"] == "Allowed"
+    assert "Duplicate" in duplicate["reason"]
+    feedback = sent[1]["contents"][-1]["parts"]
+    assert [p["functionResponse"]["id"] for p in feedback] == ["a", "b", "c"]
+    assert all(
+        p["functionResponse"]["response"] == {"status": "Available"} for p in feedback
+    )
+
+
+def test_second_round_repeat_keeps_valid_evidence(chat, gemini_exchange):
+    model, sent, responses = gemini_exchange
+    responses.extend([[call(RAM)], [call(RAM), call(SLOTS), call(BOARD)]])
+    turn = chat.ask("Can I add another 16 GB RAM module?", model)
+    assert len(sent) == 2 and not turn["notice"]
+    assert all(e["selected_by"] == "Gemini" for e in turn["events"])
+    assert len(turn["answers"]) == 3 and "16 GiB + 16 GiB = 32 GiB" in reply(turn)
+
+
+def test_duplicate_revalidates_arguments(chat, gemini_exchange):
+    model, sent, responses = gemini_exchange
+    responses.append([call(GPU), call(GPU, args={"path": "sensitive"}), call(BAT)])
+    turn = chat.ask("GPU?", model)
+    assert len(sent) == 1 and "Iris Xe" in reply(turn)
+    assert Diagnostic.POLICY.value in turn["notice"] and "non-empty" in turn["notice"]
+    assert turn["events"][-1]["decision"] == "Denied"
+    assert BAT not in chat.inspector.snapshot() and "sensitive" not in str(turn)
+
+
+@pytest.mark.parametrize("model_id", ["gemini-3.1-flash-lite", "gemini-2.5-flash-lite"])
+def test_complete_batch_needs_no_more_inference(chat, gemini_exchange, model_id):
+    model, sent, responses = gemini_exchange
+    model.model = model_id
+    responses.append([call(CPU)])
+    turn = chat.ask("CPU?", model)
+    assert not turn["notice"] and len(sent) == 1 and "i7" in reply(turn)
+
+
+@pytest.mark.parametrize(
+    ("response", "category"),
+    [
+        (400, Diagnostic.INVALID_REQUEST),
+        (
+            (
+                400,
+                {
+                    "error": {
+                        "status": "INVALID_ARGUMENT",
+                        "message": "private failure",
+                        "details": [{"reason": "API_KEY_INVALID"}],
+                    }
+                },
+            ),
+            Diagnostic.AUTHENTICATION,
+        ),
+        (401, Diagnostic.AUTHENTICATION),
+        (403, Diagnostic.PERMISSION),
+        (404, Diagnostic.MODEL),
+        (410, Diagnostic.MODEL),
+        (408, Diagnostic.TIMEOUT),
+        (429, Diagnostic.QUOTA),
+        (500, Diagnostic.SERVICE),
+        (503, Diagnostic.SERVICE),
+        (504, Diagnostic.TIMEOUT),
+        (httpx.ReadTimeout("private failure"), Diagnostic.TIMEOUT),
+        (httpx.ConnectError("private failure"), Diagnostic.NETWORK),
+        (RuntimeError("private failure"), Diagnostic.SDK),
+        ((200, {"promptFeedback": {"blockReason": "SAFETY"}}), Diagnostic.BLOCKED),
+        (
+            (200, {"candidates": [{"finishReason": "MALFORMED_FUNCTION_CALL"}]}),
+            Diagnostic.MALFORMED,
+        ),
+        ([call(CPU, willContinue=True)], Diagnostic.MALFORMED),
+        ([call(CPU, args="private failure")], Diagnostic.MALFORMED),
+        ([call(CPU, args=[])], Diagnostic.MALFORMED),
+        ([{"text": "private failure"}], Diagnostic.NO_CALL),
+    ],
+)
+def test_provider_diagnostics(chat, gemini_exchange, response, category, caplog):
+    model, sent, responses = gemini_exchange
+    responses.append(response)
+    turn = chat.ask("CPU?", model)
+    assert len(sent) == 1 and turn["notice"] == category.value
+    assert turn["engine"] == "Deterministic" and "i7" in reply(turn)
+    for sensitive in ("private failure", "unit-test"):
+        assert sensitive not in str(turn) + caplog.text
+
+
+@pytest.mark.parametrize(
+    ("response", "category"),
+    [
+        ([call("get_system_capabilities")], Diagnostic.CONNECTED),
+        (
+            [call("get_system_capabilities", args={"token": "private failure"})],
+            Diagnostic.POLICY,
+        ),
+        ([call(CPU)], Diagnostic.POLICY),
+        ([call("get_system_capabilities")] * 2, Diagnostic.POLICY),
+        (429, Diagnostic.QUOTA),
+        ([{"text": "private failure"}], Diagnostic.NO_CALL),
+    ],
+)
+def test_connection_probe_is_fixed_and_private(
+    gemini_exchange, monkeypatch, response, category
+):
+    monkeypatch.setattr("silica.workspace.PROBE_LIMIT", Limiter(3))
+    model, sent, responses = gemini_exchange
+    w = Workspace({"Gemini": model, "Deterministic": None}, False)
+    w.chat.ask("confidential RAM question")
+    w.act({"kind": "page", "value": PAGES[5]})
+    before = w.view()
+    assert before["gemini"]["state"] == "READY" and not sent
+    responses.append(response)
+    w.act({"kind": "probe", "value": ""})
+    after = w.view()
+    assert after["gemini"]["state"] == category.name
+    assert "private failure" not in str(after) and "unit-test" not in str(after)
+    assert before["audit"] == after["audit"] and before["turns"] == after["turns"]
+    assert len(sent) == 1
+    assert sent[0]["contents"] == [
+        {"role": "user", "parts": [{"text": "Which inspection tools are available?"}]}
+    ]
+    assert "confidential" not in str(sent) and "Atlas" not in str(sent)
+    assert [f["name"] for f in sent[0]["tools"][0]["functionDeclarations"]] == [
+        "get_system_capabilities"
+    ]
+    assert sent[0]["toolConfig"]["functionCallingConfig"] == {
+        "mode": "ANY",
+        "allowedFunctionNames": ["get_system_capabilities"],
+    }
+    w.act({"kind": "probe", "value": ""})
+    assert w.connection == Diagnostic.LOCAL_LIMIT and len(sent) == 1
+
+
+def test_forged_or_unconfigured_probes_cannot_send(gemini_exchange):
+    model, sent, _ = gemini_exchange
+    probe = {"kind": "probe", "value": ""}
+    disabled = Workspace({"Deterministic": None}, False)
+    disabled.act({"kind": "page", "value": PAGES[5]})
+    disabled.act(probe)
+    assert disabled.connection == Diagnostic.UNCONFIGURED
+    w = Workspace({"Gemini": model, "Deterministic": None}, False)
+    w.act(probe)
+    w.act({"kind": "page", "value": PAGES[5]})
+    w.act({"kind": "probe", "value": "private data"})
+    w.act({"kind": "engine", "value": "Deterministic"})
+    w.act(probe)
+    assert not sent and w.connection == Diagnostic.READY
+
+
+@pytest.mark.parametrize(
+    "question", ["Can I add another 16 GB RAM module?", "Another 16 GiB?"]
+)
+def test_module_followup(chat, question):
+    chat.ask("How much RAM is installed?")
+    answer = reply(chat.ask(question))
+    assert "16 GiB + 16 GiB = 32 GiB" in answer
+    assert "1 of 2 reported sockets free" in answer and "64 GiB" in answer
+    assert "Compatibility is unverified" in answer and "per-socket" in answer
+
+
+def test_module_exceeds_reported_limit(chat):
+    answer = reply(chat.ask("Can I add 64GB RAM?"))
+    assert "80 GiB" in answer and "exceeds" in answer and "could fit" not in answer
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Replace RAM with 16GB",
+        "Upgrade RAM to 32 GB",
+        "Add 2 x 16 GB RAM",
+        "Add 16 GB or 32 GB RAM?",
+        "Add 16GB SSD and check RAM",
+    ],
+)
+def test_no_misleading_sum(chat, question):
+    assert "GiB +" not in reply(chat.ask(question))
+
+
+@pytest.mark.parametrize("sample", SAMPLES[1:])
+def test_no_assumed_socket(sample):
+    answer = reply(Conversation(Demo(sample)).ask("Add another 16 GB RAM module?"))
+    assert "GiB +" not in answer and "could fit" not in answer
+
+
+def test_probe_process_limit_across_sessions(monkeypatch, gemini_exchange):
+    monkeypatch.setattr("silica.workspace.PROBE_LIMIT", Limiter(1))
+    model, sent, responses = gemini_exchange
+    responses.append([call("get_system_capabilities", args={})])
+    for category in (Diagnostic.CONNECTED, Diagnostic.LOCAL_LIMIT):
+        w = Workspace({"Gemini": model}, False)
+        w.act({"kind": "page", "value": PAGES[5]})
+        w.act({"kind": "probe", "value": ""})
+        assert w.connection == category
+    assert len(sent) == 1
+
+
+def test_gemini_configuration_is_trimmed_and_private(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    for key in ("  ", None, 123):
+        assert "Gemini" not in read_config({"GEMINI_API_KEY": key})[0]
+    config = {
+        "GEMINI_API_KEY": "  fixture-only  ",
+        "GEMINI_MODEL": "  custom-private  ",
+    }
+    w = Workspace(*read_config(config))
+    assert w.engines["Gemini"].api_key == "fixture-only"
+    assert w.engines["Gemini"].model == "custom-private"
+    assert "fixture-only" not in str(w.view()) and "custom-private" not in str(w.view())
+    config["GEMINI_MODEL"] = "  "
+    assert read_config(config)[0]["Gemini"].model == "gemini-3.1-flash-lite"
