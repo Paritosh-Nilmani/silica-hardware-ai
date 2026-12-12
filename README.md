@@ -52,6 +52,10 @@ Open **Inspect evidence** on any answered turn, expand **Structured result**, or
 
 ## How a question becomes an answer
 
+**The LLM selects tools. Local Python code validates the results, calculates hardware facts and writes the answer.** Gemini and Ollama can request several reads. SILICA discards any free-form answer the model returns. In the keyless demo, local rules also handle tool selection.
+
+For example, a model can request `get_memory_topology`. On the Atlas 14 sample, `analysis.py` subtracts 16 GiB installed from a 64 GiB firmware maximum. It reports 48 GiB of theoretical headroom and explicitly leaves module compatibility unverified. If the same tool returns permission denied, SILICA has no capacity calculation to display.
+
 ```mermaid
 flowchart LR
   UI[Streamlit workspace] --> C[Conversation]
@@ -99,7 +103,7 @@ sequenceDiagram
   Chat-->>User: Evidence-based answer and trace
 ```
 
-The model can select among nine zero-argument functions. The SDK's automatic execution is disabled. SILICA checks every call and writes the final prose from validated facts. Local rules can fill in required tools for common questions, within the same budget. Unavailable providers trigger an explicitly labelled deterministic path. This trades some conversational flexibility for predictable numbers, clearer attribution and less data leaving the machine.
+The SDK's automatic execution is disabled. The trace identifies each selection under **Selected by**. A model can request a subset of nine zero-argument tools. Local rules can supplement missing checks within the same budget of five attempts. If a later model request fails, the trace preserves any successful earlier selections and the response explains the failure.
 
 ## Optional models
 
@@ -143,7 +147,7 @@ python -m ruff check .
 python -m silica.smoke
 ```
 
-**118 tests passed** under Python 3.12 on the cloud Linux VM. The smoke check obtained CPU, memory, OS and capability data. Storage lacked complete transport evidence. PCI, firmware and board sources were unavailable, and no supported battery was exposed. Browser checks covered the demo and a private native instance. Provider tests intercepted HTTP requests. No physical laptop, live Gemini service, installed Ollama model, Windows host or public deployment was verified in that run.
+**127 tests passed** under Python 3.12 on the cloud Linux VM. The smoke check obtained CPU, memory, OS and capability data. Storage lacked complete transport evidence. PCI, firmware and board sources were unavailable, and no supported battery was exposed. Browser checks covered the demo and a private native instance. The installed Google Gen AI SDK serialized the requests in tests using mocked HTTP. This run did not exercise live Gemini inference, an installed Ollama model, a physical laptop or a public deployment. See [GitHub Actions](https://github.com/Paritosh-Nilmani/silica-hardware-ai/actions) for the separate Ubuntu and Windows matrix.
 
 Firmware may be missing or incorrect. The parser deliberately supports one unambiguous system memory array. Battery inspection covers the first detected BAT0/BAT1 device. The rule-based fallback has limited vocabulary. Future work includes consented fixtures from more laptop vendors, hybrid CPU topology checks and multilingual intent evaluation. Public server inspection is deliberately disabled to protect the host.
 

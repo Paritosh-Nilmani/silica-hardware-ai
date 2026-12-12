@@ -1,6 +1,8 @@
+import os
+import subprocess
 import sys
 import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -100,7 +102,7 @@ def test_fixed_args(monkeypatch):
         patch("subprocess.Popen") as spawn,
         patch.object(ex, "_bounded_pipe", return_value=b"test"),
     ):
-        spawn.return_value.__enter__.return_value.returncode = 0
+        spawn.return_value.returncode = 0
         assert ex.read("lsblk") == "test"
         assert spawn.call_args.args == (COMMANDS["lsblk"],)
         assert spawn.call_args.kwargs["shell"] is False
@@ -112,6 +114,7 @@ def test_fixed_args(monkeypatch):
     ("scenario", "expected"),
     [
         ("wait", Status.TIMEOUT),
+        ("early_eof", Status.TIMEOUT),
         ("overflow", Status.PARTIAL),
         ("permission", Status.DENIED),
     ],
@@ -120,17 +123,59 @@ def test_process_limits(monkeypatch, scenario, expected):
     # Replace the trusted executable with this controlled test helper.
     snippet = {
         "wait": "import time;time.sleep(3)",
-        "overflow": "print('x'*2048)",
+        "early_eof": "import os,time;os.close(1);os.close(2);time.sleep(3)",
+        "overflow": "import time;print('x'*2048,flush=True);time.sleep(3)",
         "permission": "import sys;sys.exit('Permission denied')",
     }[scenario]
     monkeypatch.setattr(ex, "_executable", lambda k: (sys.executable, "-c", snippet))
     monkeypatch.setattr(ex, "MAX_BYTES", 512)
     monkeypatch.setattr(ex, "TIMEOUT", 0.5)
+    children = []
+    popen = subprocess.Popen
+
+    def spawn(*args, **kwargs):
+        children.append(popen(*args, **kwargs))
+        return children[-1]
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
     start = time.monotonic()
     with pytest.raises(ex.ReadFailure) as error:
         ex._command("lscpu")
     assert error.value.status == expected
     assert time.monotonic() - start < 2.5
+    (child,) = children
+    assert child.stdout.closed
+    assert child.returncode is not None
+    with pytest.raises(ChildProcessError):
+        os.waitpid(child.pid, os.WNOHANG)
+
+
+def test_cleanup_race():
+    proc = Mock()
+    proc.poll.return_value = None
+    proc.kill.side_effect = ProcessLookupError
+    ex._cleanup(proc)
+    proc.wait.assert_called_once_with(timeout=ex.REAP_TIMEOUT)
+
+
+def test_delayed_kill_does_not_block_or_replace_original_failure(monkeypatch):
+    proc = Mock()
+    proc.poll.return_value = None
+    proc.wait.side_effect = subprocess.TimeoutExpired("test", ex.REAP_TIMEOUT)
+    monkeypatch.setattr(ex, "_executable", lambda key: COMMANDS[key])
+    with (
+        patch("subprocess.Popen", return_value=proc),
+        patch.object(ex, "_bounded_pipe", side_effect=ex.ReadFailure(Status.PARTIAL)),
+        patch.object(ex, "Thread") as thread,
+        pytest.raises(ex.ReadFailure) as failure,
+    ):
+        ex._command("lsblk")
+    assert failure.value.status == Status.PARTIAL
+    proc.kill.assert_called_once()
+    proc.wait.assert_called_once_with(timeout=ex.REAP_TIMEOUT)
+    assert thread.call_args.kwargs["target"] == proc.wait
+    assert thread.call_args.kwargs["daemon"]
+    thread.return_value.start.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -152,8 +197,6 @@ def test_file_error(monkeypatch, error, status):
 
 
 def test_root_blocked(monkeypatch):
-    import os
-
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
     assert not ex.native_allowed()

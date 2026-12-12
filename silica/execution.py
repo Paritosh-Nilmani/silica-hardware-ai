@@ -5,12 +5,14 @@ import selectors
 import subprocess
 import sys
 import time
+from threading import Thread
 
 from .policy import COMMANDS, FILES
 from .schema import Status
 
 MAX_BYTES = 256 * 1024
 TIMEOUT = 2.0
+REAP_TIMEOUT = 0.5
 
 
 class ReadFailure(Exception):
@@ -57,12 +59,33 @@ def _bounded_pipe(proc: subprocess.Popen) -> bytes:
             buf.extend(part)
             if len(buf) > MAX_BYTES:
                 raise ReadFailure(Status.PARTIAL, "Output exceeded the safety limit.")
-    proc.wait(timeout=max(0, deadline - time.monotonic()))
+    # EOF need not mean the child has exited. Share the original deadline.
+    try:
+        proc.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        raise ReadFailure(Status.TIMEOUT) from None
     return bytes(buf)
 
 
+def _cleanup(proc: subprocess.Popen) -> None:
+    """Reap a failed read without Popen.__exit__'s unbounded wait."""
+    proc.stdout.close()
+    if proc.poll() is not None:
+        return
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass  # Child exited between poll and kill. Still collect its status.
+    try:
+        proc.wait(timeout=REAP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        # SIGKILL can be delayed by a kernel read. Keep a reaper alive without
+        # blocking the session or overwriting the original failure status.
+        Thread(target=proc.wait, daemon=True, name="silica-reap").start()
+
+
 def _command(key: str) -> bytes:
-    with subprocess.Popen(
+    proc = subprocess.Popen(
         _executable(key),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -71,25 +94,20 @@ def _command(key: str) -> bytes:
         cwd="/",
         close_fds=True,
         env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
-    ) as proc:
-        try:
-            result = _bounded_pipe(proc)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-        if proc.returncode or key == "dmidecode":
-            if (
-                b"permission denied" in result.lower()
-                or b"operation not permitted" in result.lower()
-            ):
-                raise ReadFailure(
-                    Status.DENIED, "No privilege escalation was attempted."
-                )
-            if proc.returncode:
-                raise ReadFailure(
-                    Status.UNKNOWN, "The utility could not read this system."
-                )
-        return result
+    )
+    try:
+        result = _bounded_pipe(proc)
+    finally:
+        _cleanup(proc)
+    if proc.returncode or key == "dmidecode":
+        if (
+            b"permission denied" in result.lower()
+            or b"operation not permitted" in result.lower()
+        ):
+            raise ReadFailure(Status.DENIED, "No privilege escalation was attempted.")
+        if proc.returncode:
+            raise ReadFailure(Status.UNKNOWN, "The utility could not read this system.")
+    return result
 
 
 def read(key: str) -> str:
@@ -110,7 +128,5 @@ def read(key: str) -> str:
         raise ReadFailure(Status.MISSING) from None
     except PermissionError:
         raise ReadFailure(Status.DENIED) from None
-    except subprocess.TimeoutExpired:
-        raise ReadFailure(Status.TIMEOUT) from None
     except OSError:
         raise ReadFailure(Status.UNKNOWN) from None

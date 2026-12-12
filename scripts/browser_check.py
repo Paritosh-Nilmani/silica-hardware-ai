@@ -41,11 +41,52 @@ with sync_playwright() as play:
     def check(selector, value):
         expect(loc(selector).first).to_contain_text(value)
 
+    def check_layout():
+        expect(loc(".badge")).to_have_text("Sample data")
+        expect(loc(".badge")).to_be_in_viewport()
+        expect(loc(".busy")).to_be_hidden()
+        # Include scrollable panels. Checking only the outer main could hide
+        # controls or long tool identifiers clipped inside nested containers.
+        overflow = loc("#silica").evaluate("""root => [...root.querySelectorAll(
+            '.scroll,.content,header,.traceScroll,.receipt,.event,summary,.compose'
+        )].filter(n=>n.clientWidth && n.scrollWidth>n.clientWidth+1)
+          .map(n=>n.className || n.tagName)""")
+        assert not overflow, (page.viewport_size, overflow)
+        unnamed = loc("#silica").evaluate("""root => [...root.querySelectorAll(
+            'button,select,textarea,summary'
+        )].filter(n=>n.checkVisibility() && !n.getAttribute('aria-label') &&
+           !n.innerText.trim()).map(n=>n.tagName)""")
+        assert not unnamed, unnamed
+
+    def keyboard_drawer(trigger, drawer, last):
+        loc(trigger).focus()
+        page.keyboard.press("Enter")
+        expect(loc(drawer)).to_have_attribute("aria-modal", "true")
+        close = loc(drawer + " [data-do=close]")
+        expect(close).to_be_focused()
+        if drawer == ".right":
+            # The audit button precedes Close in the trace header.
+            page.keyboard.press("Shift+Tab")
+            expect(loc("[data-do=audit]")).to_be_focused()
+        page.keyboard.press("Shift+Tab")
+        expect(loc(last)).to_be_focused()
+        page.keyboard.press("Tab")
+        if drawer == ".right":
+            expect(loc("[data-do=audit]")).to_be_focused()
+            page.keyboard.press("Tab")
+        expect(close).to_be_focused()
+        page.keyboard.press("Escape")
+        expect(loc(drawer)).to_be_hidden()
+        expect(loc(trigger)).to_be_focused()
+
     try:
         check(".snapshot", "Atlas 14")
         page.wait_for_timeout(500)
         check(".receipt", "Workspace")
         save("overview")
+        click('nav [aria-current="page"]')
+        expect(loc("textarea")).to_be_enabled()
+        expect(loc(".send")).to_be_disabled()
         click('[data-ask="0"]')
         check(".response", "48 GiB")
         check(".receipt", "Local rules")
@@ -55,12 +96,20 @@ with sync_playwright() as play:
         check(".turn:last-of-type", "Iris Xe")
         click('[data-turn="0"]')
         check(".traceScroll", "Memory topology")
+        check(".traceContext", "Answer 1")
+        click('.strip [data-page="1"]')
+        check("h1", "System Overview")
+        click('nav [data-page="0"]')
+        check(".traceContext", "Answer 2")
+        check(".traceScroll", "get_gpu_info")
         ask("run sudo dmidecode")
         check(".turn:last-of-type", "Request blocked")
         check(".traceScroll", "Policy rejection")
         print("chat, trace, unsafe check passed")
         click("[data-do=audit]")
         check("h1", "Security Audit")
+        click("[data-do=audit]")
+        expect(loc(".busy")).to_be_hidden()
         check(".content", "Policy rejection")
         click(".panel .event summary")
         save("audit")
@@ -76,6 +125,17 @@ with sync_playwright() as play:
         ):
             click(f'[data-page="{i}"]')
             check("h1", title)
+            for width, height in [
+                (1440, 900),
+                (1081, 700),
+                (820, 1180),
+                (390, 844),
+                (320, 568),
+                (740, 320),
+            ]:
+                page.set_viewport_size({"width": width, "height": height})
+                check_layout()
+            page.set_viewport_size({"width": 1440, "height": 900})
             if i in [1, 2, 3]:
                 click("[data-do=refresh]")
                 check(".banner", "refreshed")
@@ -86,11 +146,15 @@ with sync_playwright() as play:
                     save("memory")
         click(".panel [data-do=clear]")
         check(".snapshot", "Atlas 14")
-        print("all pages passed")
+        print("all six views passed layout, control labels and sample checks")
+        page.reload()
+        check(".snapshot", "Atlas 14")
         click("[data-do=mode]")
         check("dialog", "Disabled")
+        expect(page.get_by_role("dialog", name="Operating mode")).to_be_visible()
         click("dialog button")
         click("[data-do=sources]")
+        expect(page.get_by_role("dialog", name="Tool availability")).to_be_visible()
         check("dialog", "get_gpu_info")
         page.keyboard.press("Escape")
         loc("#profile").select_option(label="Slate Air 13")
@@ -127,8 +191,33 @@ with sync_playwright() as play:
         save("mobile")
         page.reload()
         check(".snapshot", "Atlas 14")
-        ask("Is my SSD NVMe?")
+        keyboard_drawer("[data-do=menu]", ".left", '.left [data-page="5"]')
+        keyboard_drawer("[data-do=trace]", ".right", "[data-do=download]")
+        loc("textarea").fill("Is my SSD NVMe?")
+        loc("textarea").press("Shift+Enter")
+        expect(loc(".turn")).to_have_count(0)
+        expect(loc(".send")).to_be_enabled()
+        click(".send")
         check(".response", "NVMe")
+        click(".evidenceLink")
+        check(".traceContext", "Answer 1 · Sample data")
+        expect(loc(".right [data-do=close]")).to_be_focused()
+        page.keyboard.press("Escape")
+        expect(loc(".evidenceLink")).to_be_focused()
+        click("[data-do=menu]")
+        click("[data-do=mode]")
+        page.keyboard.press("Escape")
+        expect(loc(".left")).to_be_visible()
+        click('nav [data-page="2"]')
+        check("h1", "Memory & Upgrades")
+        check_layout()
+        click("[data-do=menu]")
+        click('nav [data-page="0"]')
+        check(".response", "NVMe")
+        click(".formFoot [data-page]")
+        check("h1", "Settings & Privacy")
+        check(".panel", "only engine configured")
+        expect(loc("#engine")).to_have_count(0)
         assert not errors, errors
         print("mobile drawers, reset, narrow layout and reload passed")
     except Exception:

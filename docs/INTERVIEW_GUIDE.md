@@ -4,7 +4,7 @@
 
 “SILICA helps someone answer a hardware question about a Linux laptop without knowing the commands or how to interpret firmware tables. It also supports a browser demo with three fictional laptops, so I can show the workflow from Windows.
 
-Consider a RAM upgrade. Linux reports the amount of memory it can use and how much is currently available. Neither number tells us whether the laptop has an empty socket. SILICA can ask a model to choose separate tools for memory counters, the firmware topology and the motherboard. Each function has a strict empty input object. The model can choose a function, and the application controls the exact read operation.
+Consider a RAM upgrade. Linux reports the amount of memory it can use and how much is currently available. Neither number tells us whether the laptop has an empty socket. SILICA can ask a model to choose separate tools for memory counters, the firmware topology and the motherboard. Each function has a strict empty input object. The model selects tools. Local Python code validates each request and each result, calculates the hardware facts and writes the answer. The application ignores any prose returned by the model.
 
 A policy layer validates every request, limits the number of calls and checks the result schema. The Linux provider runs fixed utilities without a shell or elevated permissions. The demo provider returns equivalent typed sample records. Both paths feed the same calculations and trace.
 
@@ -16,7 +16,7 @@ Gemini and a local Ollama server are optional. The keyless demo uses labelled de
 
 1. In `app.py`, find the per-session `Workspace`. A message from the browser is checked against actions Python supports.
 2. In `chat.py`, follow `ask`. It checks the question, finds common intents and gathers context. For *“Can I upgrade it?”*, the previous topic helps resolve *it*.
-3. In `llm.py`, find `FunctionDeclaration`. Think of this as a menu of named functions, each with a description and a contract. A response can contain `{"name":"get_memory_topology","arguments":{}}`. The model does not have a shell.
+3. In `llm.py`, find `FunctionDeclaration`. Think of this as a menu of named functions, each with a description and a contract. Gemini can return a `functionCall` with `{"name":"get_memory_topology","args":{}}`. SILICA maps `args` to the registry’s `arguments` field. The model does not have a shell.
 4. In `audit.py`, follow `invoke` into `policy.validate` and the provider. Each action has a budget and a duplicate check. A fresh cache hit avoids another hardware read.
 5. In `execution.py`, inspect the fixed executable lookup, process options, deadline and byte cap. In `parsers.py`, look for the array-handle comparison. It prevents counting a cache or an unrelated device as system RAM.
 6. In `analysis.py`, compare installed, usable and available memory. The sample Atlas has 16 GiB installed and a 64 GiB firmware maximum. The 48 GiB difference is theoretical. It does not tell us the maximum module size that fits one socket.
@@ -24,9 +24,13 @@ Gemini and a local Ollama server are optional. The keyless demo uses labelled de
 
 ## Likely questions
 
+**Who decides what to inspect and who writes the answer?**
+
+With a model enabled, Gemini or Ollama proposes tool calls. Python decides which are allowed. The trace identifies model selections and any extra reads chosen by local rules. The same `analysis.py` code writes every hardware answer from typed evidence in both native and demo modes. When a model says “128 GiB” in free text but firmware provides no maximum, SILICA reports that the maximum is unknown.
+
 **How do you know this uses actual function calling?**
 
-The Google Gen AI SDK receives function declarations and returns structured function calls. The app disables automatic execution, validates the response and supplies function responses on a second round when needed. `test_gemini_sdk` intercepts HTTP beneath the installed SDK and examines both requests. A live demonstration should show **Selected by Gemini**. The keyless demo alone demonstrates only deterministic routing.
+The Google Gen AI SDK receives function declarations and returns structured function calls. The app disables automatic execution, validates the response and supplies function responses on a second round when needed. `test_gemini_sdk` intercepts HTTP beneath the installed SDK. It checks the serialized function declarations, order, optional call IDs, preserved model parts and status-only responses. This verifies the client contract. Live inference requires a successful real API request. Show **Selected by Gemini** only if it appears in the trace. The keyless demo uses deterministic routing.
 
 **Why not pass a model-generated command to subprocess with shell disabled?**
 

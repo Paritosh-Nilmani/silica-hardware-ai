@@ -24,6 +24,7 @@ class Workspace:
         self.profiles = [*SAMPLES, *([LIVE] if native else [])]
         self.page = PAGES[0]
         self.notice = ""
+        self.revision = 0
         self.limit = Limiter(24)
         self.reset(LIVE if native else SAMPLES[0])
 
@@ -32,6 +33,9 @@ class Workspace:
         self.page = PAGES[0]
 
     def act(self, action):
+        # Streamlit can skip rendering identical payloads. Acknowledge even a
+        # repeated navigation or rate-limit response to release pending controls.
+        self.revision += 1
         self.notice = ""
         if not isinstance(action, dict) or not isinstance(action.get("value"), str):
             self.notice = "Invalid action."
@@ -44,6 +48,8 @@ class Workspace:
             self.page = value
             if value in PANELS:
                 self.chat.scan(PANELS[value])
+            elif value == PAGES[0] and not self.chat.turns:
+                self.chat.scan(OVERVIEW)
         elif kind == "profile" and value in self.profiles:
             self.reset(value)
         elif kind == "engine" and value in self.engines:
@@ -69,6 +75,7 @@ class Workspace:
         virtual = self.chat.virtual
         available = self.chat.inspector.provider.available()
         return {
+            "revision": self.revision,
             "pages": PAGES,
             "page": self.page,
             "profiles": self.profiles,
@@ -84,7 +91,9 @@ class Workspace:
             "available": available,
             "suggestions": self.chat.suggestions(),
             "turns": list(self.chat.turns),
-            "events": [event.model_dump(mode="json") for event in self.chat.last],
+            "events": self.chat.turns[-1]["events"]
+            if self.page == PAGES[0] and self.chat.turns
+            else [event.model_dump(mode="json") for event in self.chat.last],
             "audit": [
                 event.model_dump(mode="json")
                 for event in reversed(self.chat.inspector.audit)

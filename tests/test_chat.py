@@ -109,6 +109,25 @@ def test_navigation():
     assert not any(e.cached for e in a.chat.last)
 
 
+def test_repeated_actions_are_acknowledged_even_when_limited():
+    w = Workspace({"Deterministic": None}, False)
+    w.limit = Limiter(1)
+    for i in range(1, 4):
+        w.act({"kind": "page", "value": PAGES[5]})
+        assert w.view()["revision"] == i
+    assert "limit" in w.notice
+
+
+def test_chat_restores_answer_evidence_after_view_change():
+    w = Workspace({"Deterministic": None}, False)
+    w.act({"kind": "ask", "value": "GPU?"})
+    original = w.view()["events"]
+    w.act({"kind": "page", "value": PAGES[1]})
+    assert w.view()["events"] != original
+    w.act({"kind": "page", "value": PAGES[0]})
+    assert w.view()["events"] == original
+
+
 def test_private_switch(monkeypatch):
     monkeypatch.delenv("SILICA_LOCAL", raising=False)
     engines, native = read_config({"SILICA_LOCAL": "1"})
@@ -176,24 +195,26 @@ def test_provider_failure(chat):
     assert "i7" in reply(turn)
 
 
-def test_gemini_sdk(chat, monkeypatch):
-    """Intercept the installed SDK at the HTTP boundary; no key or network needed."""
+@pytest.fixture
+def gemini_exchange(monkeypatch):
+    """Exercise the pinned SDK and intercept the serialized HTTP exchange."""
     sent = []
+    responses = []
 
     def respond(client, request, *args, **kwargs):
         sent.append(json.loads(request.content))
-        part = (
-            {"functionCall": {"name": GPU, "args": {}}}
-            if len(sent) == 1
-            else {"text": "Fake model spec 1234"}
-        )
+        body = responses.pop(0)
+        if isinstance(body, int):
+            return httpx.Response(
+                body, request=request, json={"error": {"message": "private failure"}}
+            )
         return httpx.Response(
             200,
             request=request,
             json={
                 "candidates": [
                     {
-                        "content": {"role": "model", "parts": [part]},
+                        "content": {"role": "model", "parts": body},
                         "finishReason": "STOP",
                     }
                 ]
@@ -201,17 +222,86 @@ def test_gemini_sdk(chat, monkeypatch):
         )
 
     monkeypatch.setattr(httpx.Client, "send", respond)
-    turn = chat.ask("display silicon?", Gemini("unit-test", "gemini-3.1-flash-lite"))
+    return Gemini("unit-test", "gemini-3.1-flash-lite"), sent, responses
+
+
+def test_gemini_sdk(chat, gemini_exchange):
+    model, sent, responses = gemini_exchange
+    parts = [
+        {
+            "functionCall": {"id": "call-a", "name": GPU, "args": {}},
+            "thoughtSignature": "YWJjZA==",
+        },
+        {"functionCall": {"id": "call-b", "name": CPU, "args": {}}},
+        {"functionCall": {"name": BAT}},
+    ]
+    responses.extend([parts, [{"text": "Fake model spec 1234"}]])
+    turn = chat.ask("display silicon?", model)
     assert len(sent) == 2 and turn["engine"].startswith("Gemini")
-    assert (
-        "functionDeclarations" in sent[0]["tools"][0] and "systemInstruction" in sent[0]
-    )
-    assert sent[1]["contents"][-1]["parts"][0]["functionResponse"]["response"] == {
-        "status": "Available"
-    }
+    functions = sent[0]["tools"][0]["functionDeclarations"]
+    assert GPU in {f["name"] for f in functions}
+    for f in functions:
+        schema = f.get("parametersJsonSchema") or f["parameters_json_schema"]
+        assert schema["type"] == "object" and schema["properties"] == {}
+        assert schema["additionalProperties"] is False
+    assert sent[0]["toolConfig"]["functionCallingConfig"]["mode"] == "AUTO"
+    assert "systemInstruction" in sent[0]
+    question, original, feedback = sent[1]["contents"]
+    assert question["role"] == "user" and feedback["role"] == "user"
+    assert original == {"role": "model", "parts": parts}
+    assert feedback["parts"] == [
+        {
+            "functionResponse": {
+                "name": GPU,
+                "id": "call-a",
+                "response": {"status": "Available"},
+            }
+        },
+        {
+            "functionResponse": {
+                "name": CPU,
+                "id": "call-b",
+                "response": {"status": "Available"},
+            }
+        },
+        {"functionResponse": {"name": BAT, "response": {"status": "Available"}}},
+    ]
     assert (
         "Fake" not in str(turn) and "Iris Xe" in reply(turn) and "Iris" not in str(sent)
     )
+
+
+def test_gemini_handles_new_tool_in_second_round(chat, gemini_exchange):
+    model, sent, responses = gemini_exchange
+    responses.extend(
+        [[{"functionCall": {"name": name, "args": {}}}] for name in (CPU, GPU)]
+    )
+    turn = chat.ask("display silicon?", model)
+    assert len(sent) == 2
+    assert [a["tool"] for a in turn["answers"]] == [CPU, GPU]
+    assert all(e["selected_by"] == "Gemini" for e in turn["events"])
+
+
+def test_gemini_rejects_arguments_before_dispatch(chat, gemini_exchange):
+    model, sent, responses = gemini_exchange
+    responses.append([{"functionCall": {"name": GPU, "args": {"path": "/private"}}}])
+    turn = chat.ask("CPU?", model)
+    assert len(sent) == 1 and turn["engine"] == "Deterministic"
+    assert turn["events"][0]["decision"] == "Denied"
+    assert "private" not in str(turn) and GPU not in chat.inspector.snapshot()
+
+
+@pytest.mark.parametrize("first_round", [True, False])
+def test_gemini_quota_failure(chat, gemini_exchange, first_round):
+    model, sent, responses = gemini_exchange
+    if not first_round:
+        responses.append([{"functionCall": {"name": CPU, "args": {}}}])
+    responses.append(429)
+    turn = chat.ask("CPU?", model)
+    assert len(sent) == (1 if first_round else 2)
+    assert "rate limited" in turn["notice"] and "private failure" not in str(turn)
+    assert "i7" in reply(turn)
+    assert turn["engine"].startswith("Deterministic" if first_round else "Gemini")
 
 
 def test_ollama(chat, monkeypatch):

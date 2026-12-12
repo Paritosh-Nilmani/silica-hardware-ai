@@ -201,7 +201,7 @@ class Demo:
             state="Occupied",
             size_bytes=capacity * gib,
             mounting="Onboard" if air else "Socket",
-            memory_type="LPDDR5" if air else "DDR4",
+            memory_type="LPDDR4X" if air else "DDR4",
         )
         self.records = {
             "get_cpu_info": s.CPU(

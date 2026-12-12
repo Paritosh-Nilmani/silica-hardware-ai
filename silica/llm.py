@@ -86,10 +86,12 @@ class Gemini:
                 # Preserve the original parts (including any SDK thought signatures).
                 contents.append(response.candidates[0].content)
                 parts = [
-                    t.Part.from_function_response(
-                        name=f["name"], response={"status": f["status"]}
+                    t.Part(
+                        function_response=t.FunctionResponse(
+                            id=call.id, name=f["name"], response={"status": f["status"]}
+                        )
                     )
-                    for f in feedback
+                    for call, f in zip(calls, feedback, strict=True)
                 ]
                 contents.append(t.Content(role="user", parts=parts))
 

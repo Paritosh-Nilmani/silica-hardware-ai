@@ -130,7 +130,7 @@ class Conversation:
             if planner:
                 request.origin = planner.name
                 notice = llm.select(planner, question, list(self.history), request)
-                if not notice:
+                if request.results:
                     engine = planner.name + " tools · Local answer"
             # Supplement known questions deterministically, including missing tools,
             # so capability filtering never disguises unavailable evidence.
