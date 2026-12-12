@@ -1,0 +1,29 @@
+[server]
+headless = true
+enableStaticServing = true
+maxMessageSize = 2
+maxUploadSize = 1
+
+[client]
+toolbarMode = "minimal"
+showErrorDetails = "none"
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
+primaryColor = "#4a6437"
+backgroundColor = "#faf9f5"
+textColor = "#272923"
+paddingTop = "0"
+
+[[theme.fontFaces]]
+family = "Inter"
+url = "app/static/inter.woff2"
+weight = "100 900"
+
+[[theme.fontFaces]]
+family = "Plex"
+url = "app/static/plex.woff2"
+weight = "400"

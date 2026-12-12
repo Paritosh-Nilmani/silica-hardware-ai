@@ -1,0 +1,4 @@
+streamlit==1.68.0
+google-genai==2.34.0
+pydantic>=2.11,<3
+httpx>=0.28,<1
