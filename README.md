@@ -12,10 +12,10 @@ Ask **“Can I add more RAM?”** and SILICA distinguishes the RAM Linux can use
 
 ## Try it
 
-Use Python 3.11 or 3.12. Run commands in the repository root. No application account, API key or paid service is required. On the review branch, clone with
+Use Python 3.11 or 3.12. Run commands in the repository root. No application account, API key or paid service is required. Clone the repository with
 
 ```sh
-git clone --branch feature/silica-workstation https://github.com/Paritosh-Nilmani/silica-hardware-ai.git
+git clone https://github.com/Paritosh-Nilmani/silica-hardware-ai.git
 cd silica-hardware-ai
 ```
 
@@ -96,20 +96,24 @@ sequenceDiagram
       Policy-->>Chat: Safe reason
     end
   end
-  opt Second round if budget remains
+  opt Second round if needed and budget remains
     Chat->>Model: Function responses containing statuses only
     Model-->>Chat: Related calls or finish
   end
   Chat-->>User: Evidence-based answer and trace
 ```
 
-The SDK's automatic execution is disabled. The trace identifies each selection under **Selected by**. A model can request a subset of nine zero-argument tools. Local rules can supplement missing checks within the same budget of five attempts. If a later model request fails, the trace preserves any successful earlier selections and the response explains the failure.
+The SDK's automatic execution is disabled. The trace identifies each selection under **Selected by**. A model can request a subset of nine zero-argument tools. Local rules can supplement missing checks within the same budget of five attempts. A repeated valid call counts toward this limit and reuses the same evidence. SILICA skips a second model request when the first batch covers the question. If a later request fails, the trace preserves successful selections and the response explains the failure.
+
+Try asking Atlas 14 *How much RAM is installed?* followed by *Can I add another 16 GB RAM module?* SILICA uses the reported free socket and calculates **16 GiB + 16 GiB = 32 GiB**. The proposed total is below the reported 64 GiB maximum. Module compatibility still needs confirmation in the service manual.
 
 ## Optional models
 
 - **Gemini** — Set `GEMINI_API_KEY` and optionally `GEMINI_MODEL` as environment variables or in `.streamlit/secrets.toml`. A configured key selects Gemini by default. The suggested model ID is `gemini-3.1-flash-lite`. Confirm current free-tier eligibility for your project before enabling it. Gemini receives the filtered question, recent tool names, tool schemas and statuses. Do not enter identifying or confidential information.
 - **Ollama** — On a private installation, install Ollama and pull a tool-capable local model with `ollama pull qwen3:4b`. Start the local service if necessary, enable `SILICA_LOCAL=1` and select Ollama in **Settings & Privacy**. Choose another installed model via `OLLAMA_MODEL`. Once downloaded, a local model can work offline.
 - **Deterministic** — Available in every mode. Select it to avoid model calls. The application does not load `.env` files automatically.
+
+With Gemini selected, open **Settings & Privacy → Test Gemini connection**. This sends one fixed question, uses quota and checks that the configured model returns one valid tool call. It sends no hardware data or chat history and runs no inspection. For a real question, check **Selected by** in the execution trace to distinguish Gemini selections from local rules. The [troubleshooting table](docs/DEPLOYMENT.md#troubleshooting) explains the results.
 
 [Configuration and free deployment](docs/DEPLOYMENT.md) includes Streamlit Community Cloud steps. Deploy `app.py` from the reviewed branch, choose Python 3.12 and leave Secrets empty for the public demo. Never enable local mode on a public server.
 
@@ -147,7 +151,7 @@ python -m ruff check .
 python -m silica.smoke
 ```
 
-**127 tests passed** under Python 3.12 on the cloud Linux VM. The smoke check obtained CPU, memory, OS and capability data. Storage lacked complete transport evidence. PCI, firmware and board sources were unavailable, and no supported battery was exposed. Browser checks covered the demo and a private native instance. The installed Google Gen AI SDK serialized the requests in tests using mocked HTTP. This run did not exercise live Gemini inference, an installed Ollama model, a physical laptop or a public deployment. See [GitHub Actions](https://github.com/Paritosh-Nilmani/silica-hardware-ai/actions) for the separate Ubuntu and Windows matrix.
+**170 tests passed** under Python 3.12 on the cloud Linux VM. The smoke check obtained CPU, memory, OS and capability data. Storage lacked complete transport evidence. PCI, firmware and board sources were unavailable, and no supported battery was exposed. Browser checks covered the demo and a private native instance. The installed Google Gen AI SDK serialized the requests in tests using mocked HTTP. Live Gemini inference, an installed Ollama model, a physical laptop and deployment of these changes remain unverified in this run. See [GitHub Actions](https://github.com/Paritosh-Nilmani/silica-hardware-ai/actions) for the separate Ubuntu and Windows matrix.
 
 Firmware may be missing or incorrect. The parser deliberately supports one unambiguous system memory array. Battery inspection covers the first detected BAT0/BAT1 device. The rule-based fallback has limited vocabulary. Future work includes consented fixtures from more laptop vendors, hybrid CPU topology checks and multilingual intent evaluation. Public server inspection is deliberately disabled to protect the host.
 

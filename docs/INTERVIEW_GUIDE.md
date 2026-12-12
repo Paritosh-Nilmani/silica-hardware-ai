@@ -30,7 +30,7 @@ With a model enabled, Gemini or Ollama proposes tool calls. Python decides which
 
 **How do you know this uses actual function calling?**
 
-The Google Gen AI SDK receives function declarations and returns structured function calls. The app disables automatic execution, validates the response and supplies function responses on a second round when needed. `test_gemini_sdk` intercepts HTTP beneath the installed SDK. It checks the serialized function declarations, order, optional call IDs, preserved model parts and status-only responses. This verifies the client contract. Live inference requires a successful real API request. Show **Selected by Gemini** only if it appears in the trace. The keyless demo uses deterministic routing.
+The Google Gen AI SDK receives function declarations and returns structured function calls. The app disables automatic execution, validates the response and supplies function responses on a second round when needed. `test_gemini_sdk` intercepts HTTP beneath the installed SDK. It checks the serialized function declarations, order, optional call IDs, preserved model parts and status-only responses. This verifies the client contract. Live inference requires a successful real API request. **Settings & Privacy → Test Gemini connection** uses a fixed question and requires exactly one valid capabilities call. It consumes quota and performs no hardware read. A passing check establishes that this model can return that call. Verify real chat selection separately. Show **Selected by Gemini** only if it appears in the trace. The keyless demo uses deterministic routing.
 
 **Why not pass a model-generated command to subprocess with shell disabled?**
 
@@ -42,7 +42,7 @@ The model can interpret varied language and coordinate multiple reads. Rules sup
 
 **What happens if the model returns an invented tool, repeats itself or fails?**
 
-The registry rejects unknown names and extra fields. The request suppresses duplicates. Five attempts and two model rounds bound the work. Provider errors produce safe feedback and a deterministic route when possible. The interface says when a limit leaves a question incomplete.
+The registry rejects unknown names and extra fields. A valid repeat reuses evidence, gets its own audit entry and still counts against the budget. Five attempts and two model rounds bound the work. Provider errors produce safe feedback and a deterministic route when possible. The interface says when a limit leaves a question incomplete.
 
 **How does the app handle root access?**
 

@@ -2,6 +2,7 @@
 
 from .analysis import snapshot_values, summarize
 from .chat import BAT, BOARD, DISKS, GPU, OVERVIEW, UPGRADE, Conversation, Limiter
+from .diagnostics import Diagnostic
 from .providers import LIVE, SAMPLES, Demo, Linux
 from .report import report
 
@@ -15,6 +16,7 @@ PAGES = (
 )
 PANELS = {PAGES[1]: OVERVIEW, PAGES[2]: UPGRADE, PAGES[3]: (DISKS, GPU, BAT, BOARD)}
 PROCESS_LIMIT = Limiter(120)
+PROBE_LIMIT = Limiter(3)
 
 
 class Workspace:
@@ -26,6 +28,10 @@ class Workspace:
         self.notice = ""
         self.revision = 0
         self.limit = Limiter(24)
+        self.probe_limit = Limiter(1)
+        self.connection = (
+            Diagnostic.READY if "Gemini" in engines else Diagnostic.UNCONFIGURED
+        )
         self.reset(LIVE if native else SAMPLES[0])
 
     def reset(self, profile):
@@ -54,6 +60,17 @@ class Workspace:
             self.reset(value)
         elif kind == "engine" and value in self.engines:
             self.engine = value
+        elif (
+            kind == "probe"
+            and value == ""
+            and self.page == PAGES[5]
+            and self.engine == "Gemini"
+            and "Gemini" in self.engines
+        ):
+            if self.probe_limit.allow() and PROBE_LIMIT.allow():
+                self.connection = self.engines["Gemini"].check_connection()
+            else:
+                self.connection = Diagnostic.LOCAL_LIMIT
         elif kind == "ask":
             self.page = PAGES[0]
             self.chat.ask(value, self.engines[self.engine])
@@ -81,6 +98,13 @@ class Workspace:
             "profiles": self.profiles,
             "engines": list(self.engines),
             "engine": self.engine,
+            "gemini": {
+                "model": self.engines["Gemini"].display_model
+                if "Gemini" in self.engines
+                else None,
+                "state": self.connection.name,
+                "message": self.connection.value,
+            },
             "notice": self.notice,
             "report": report(self.chat),
             "summary": snapshot_values(snapshot, virtual),

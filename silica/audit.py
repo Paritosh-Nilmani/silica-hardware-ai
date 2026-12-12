@@ -58,14 +58,27 @@ class Request:
         try:
             name = validate(raw)
         except (ValueError, TypeError):
-            self.deny("Invalid tool name or arguments")
+            proposed = raw.get("name") if isinstance(raw, dict) else None
+            if type(proposed) is str and proposed in TOOLS:
+                self.deny("Invalid call fields or non-empty arguments")
+            else:
+                self.deny("Unknown or malformed tool name")
             return None
         if offered is not None and name not in offered:
             self.deny("Tool was not offered")
             return None
         if name in self.results:
-            self.deny("Duplicate call suppressed")
-            return None
+            # Only identical, fully validated zero-argument calls can reuse
+            # evidence. Keep the attempt budget and one response per call ID.
+            item = self.results[name]
+            self._event(
+                start,
+                decision="Allowed",
+                evidence=item,
+                cached=True,
+                reason="Duplicate read suppressed. Reused evidence from this request.",
+            )
+            return item
         previous = self.inspector.cache.get(name)
         cached = bool(
             previous

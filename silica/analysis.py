@@ -1,5 +1,7 @@
 """All quantities and recommendations are derived here, including in LLM mode."""
 
+import re
+
 from . import schema as s
 
 
@@ -27,7 +29,27 @@ def installed(t: s.Topology | None):
     )
 
 
-def upgrade(t: s.Topology | None, virtual=False):
+def requested_module(question: str) -> int | None:
+    """Parse one additive RAM module, never a target total or a replacement."""
+    q = question.lower()
+    if re.search(
+        r"\b(?:replace\w*|swap\w*|total|instead|ssd|disk|storage|vram|gpu)\b", q
+    ):
+        return None
+    if len(re.findall(r"\d+\s*gi?b\b", q)) != 1 or re.search(
+        r"\b(?:modules|sticks|dimms)\b|[×x*]\s*\d", q
+    ):
+        return None
+    match = re.search(
+        r"\b(?:add(?:ing)?|install(?:ing)?|another|extra|additional)\s+"
+        r"(?:(?:a|an|one|another|extra|additional|single)\s+){0,2}"
+        r"([1-9]\d{0,3})\s*gi?b\b",
+        q,
+    )
+    return int(match[1]) * 2**30 if match else None
+
+
+def upgrade(t: s.Topology | None, virtual=False, module_bytes=None):
     if virtual:
         return "Guest hardware cannot confirm physical sockets or upgrade capacity. Inspect the laptop directly."
     if not t:
@@ -57,6 +79,20 @@ def upgrade(t: s.Topology | None, virtual=False):
             )
         elif not free:
             parts.append("An upgrade may require replacing a module.")
+        elif module_bytes:
+            proposed = total + module_bytes
+            parts.insert(
+                0,
+                f"Using binary RAM sizes, the proposed configuration is {gib(total)} + {gib(module_bytes)} = {gib(proposed)}.",
+            )
+            if t.maximum_bytes and proposed > t.maximum_bytes:
+                parts.append(
+                    "That configuration exceeds the reported firmware maximum."
+                )
+            else:
+                parts.append(
+                    "One additional module could fit if the socket and board support it."
+                )
         else:
             parts.append("A module may fit the empty socket.")
     else:
@@ -65,7 +101,7 @@ def upgrade(t: s.Topology | None, virtual=False):
         parts.append(f"Firmware maximum is {gib(t.maximum_bytes)}.")
         if total and sockets:
             parts.append(
-                f"That leaves {gib(t.maximum_bytes - total)} of theoretical capacity."
+                f"The current installation leaves {gib(t.maximum_bytes - total)} of theoretical capacity."
             )
     else:
         parts.append("Firmware maximum is unknown.")
@@ -81,7 +117,7 @@ def disk_line(d):
     return f"{gb(d.size_bytes)} {transport} {media}"
 
 
-def summarize(e: s.Evidence, virtual=False):
+def summarize(e: s.Evidence, virtual=False, module_bytes=None):
     data = e.data
     if not data:
         if e.tool == "get_memory_topology":
@@ -103,7 +139,7 @@ def summarize(e: s.Evidence, virtual=False):
         case s.Memory():
             return f"Linux reports {gib(data.usable_bytes)} usable RAM. Currently available for apps: {gib(data.available_bytes)}. These counters don’t measure installed modules."
         case s.Topology():
-            return upgrade(data, virtual)
+            return upgrade(data, virtual, module_bytes)
         case s.Storage():
             lines = [
                 disk_line(d) + (f" ({d.model})" if d.model else "") for d in data.disks

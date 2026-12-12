@@ -6,7 +6,7 @@ from collections import deque
 from threading import Lock
 
 from . import llm
-from .analysis import summarize
+from .analysis import requested_module, summarize
 from .audit import Inspector
 from .parsers import redact
 from .policy import UNSAFE
@@ -64,7 +64,7 @@ def route(question, previous):
         if re.search(r"\b(?:" + pattern + r")\b", q)
     ]
     upgrade = re.search(
-        r"\b(?:add|more|expand|upgrade\w*|upgrad\w*|replace|maximum|max|capacity|install|slots?|soldered)\b",
+        r"\b(?:add|another|extra|additional|more|expand|upgrade\w*|upgrad\w*|replace|maximum|max|capacity|install|slots?|soldered)\b",
         q,
     )
     if not selected:
@@ -118,6 +118,7 @@ class Conversation:
         question = question.strip()
         request = self.inspector.start()
         engine, notice = "Deterministic", ""
+        module_bytes = None
         if not question or len(question) > 500 or UNSAFE.search(question):
             request.origin = "Policy"
             request.deny()
@@ -127,9 +128,13 @@ class Conversation:
         else:
             previous = self.history[-1] if self.history else []
             required = route(question, previous)
+            if SLOTS in required:
+                module_bytes = requested_module(question)
             if planner:
                 request.origin = planner.name
-                notice = llm.select(planner, question, list(self.history), request)
+                notice = llm.select(
+                    planner, question, list(self.history), request, required=required
+                )
                 if request.results:
                     engine = planner.name + " tools · Local answer"
             # Supplement known questions deterministically, including missing tools,
@@ -150,7 +155,7 @@ class Conversation:
                 self.history.append(list(request.results))
         self.last = request.events
         answers = [
-            {"tool": name, "text": summarize(e, self.virtual)}
+            {"tool": name, "text": summarize(e, self.virtual, module_bytes)}
             for name, e in request.results.items()
         ]
         turn = {
